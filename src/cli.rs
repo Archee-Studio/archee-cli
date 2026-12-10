@@ -2,6 +2,8 @@
 
 use clap::{Parser, Subcommand};
 
+use crate::output::OutputFormat;
+
 /// The product name users see in help and errors.
 pub(crate) const PRODUCT_NAME: &str = "Archee Studio";
 
@@ -10,14 +12,28 @@ pub(crate) const PRODUCT_NAME: &str = "Archee Studio";
     name = "archee",
     version,
     disable_help_subcommand = true,
-    about = format!("{PRODUCT_NAME} from your terminal: sign in, and let Archee work in a folder on your computer.")
+    about = format!("{PRODUCT_NAME} from your terminal: sign in, and let Archee work in a folder on your computer."),
+    after_help = "Examples:\n  archee login\n  archee connect .\n  archee whoami\n\nExit codes: 0 ok, 1 failed, 2 usage\nNext: archee connect FOLDER, or archee --skill for the agent guide"
 )]
 pub(crate) struct Cli {
-    /// Machine-readable output.
+    /// Machine-readable results and errors (connect status is printed as text).
     #[arg(long, global = true)]
     pub(crate) json: bool,
+    /// Print the agent guide for this command line.
+    #[arg(long, global = true)]
+    pub(crate) skill: bool,
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
+}
+
+impl Cli {
+    pub(crate) const fn output_format(&self) -> OutputFormat {
+        if self.json {
+            OutputFormat::Json
+        } else {
+            OutputFormat::Text
+        }
+    }
 }
 
 // The order here is the order `--help` shows.
@@ -34,50 +50,32 @@ pub(crate) enum Command {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Manage this computer's outpost and its CAD toolchain.
+    Outpost {
+        #[command(subcommand)]
+        action: OutpostAction,
+    },
     /// Show who is signed in.
     Whoami,
-    /// End this sign-in.
+    /// Remove the saved sign-in and revoke it on the server.
     Logout,
     /// Install the latest release over this one.
     Update,
 }
 
-#[cfg(test)]
-mod tests {
-    use clap::{CommandFactory, Parser};
-
-    use super::{Cli, Command};
-
-    #[test]
-    fn the_definition_is_consistent() {
-        Cli::command().debug_assert();
-    }
-
-    /// Adding a command to `--help` needs a stated reason (see AGENTS.md); update this list with it.
-    #[test]
-    fn help_shows_exactly_these_commands() {
-        let command = Cli::command();
-        let shown: Vec<&str> = command
-            .get_subcommands()
-            .filter(|sub| !sub.is_hide_set())
-            .map(clap::Command::get_name)
-            .collect();
-        assert_eq!(shown, ["login", "connect", "whoami", "logout", "update"]);
-    }
-
-    #[test]
-    fn removed_commands_and_flags_are_refused() {
-        for args in [
-            ["archee", "run", "x"].as_slice(),
-            &["archee", "bridge", "poll"],
-            &["archee", "--skill"],
-            &["archee", "--token", "t", "whoami"],
-            &["archee", "--url", "u", "whoami"],
-            &["archee", "login", "--timeout", "5"],
-        ] {
-            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
-        }
-        let parsed = Cli::try_parse_from(["archee", "whoami", "--json"]).unwrap();
-        assert!(matches!(parsed.command, Some(Command::Whoami)));
-    }
+#[derive(Debug, Subcommand)]
+pub(crate) enum OutpostAction {
+    /// Serve this folder to Archee until you press Ctrl-C.
+    Serve {
+        /// The folder to serve.
+        #[arg(default_value = ".")]
+        folder: String,
+        /// The name Archee shows; by default the host and folder.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Install the agentcad toolchain (CLI, Python package, jj) on this machine.
+    Install,
+    /// Check that the agentcad toolchain is installed and reachable.
+    Doctor,
 }

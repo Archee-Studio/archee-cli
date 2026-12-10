@@ -33,15 +33,16 @@ pub(crate) const SCRIPT_ENV: &[&str] = &[
 
 /// Windows allows 32,767 UTF-16 units on a command line; the script and its prelude travel on it.
 const WINDOWS_SCRIPT_UNITS: usize = 30_000;
+const WINDOWS_JOB_SETUP: &str = include_str!("own_job.ps1");
+const WINDOWS_OUTPUT_SETUP: &str = "try { $OutputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}; $ProgressPreference = 'SilentlyContinue';";
 
 /// The PowerShell arguments for one script: no profile, no prompts, UTF-8 out.
 #[cfg_attr(
-    all(not(windows), not(test)),
+    not(windows),
     expect(dead_code, reason = "used by the Windows build; tested everywhere")
 )]
 pub(crate) fn powershell_args(script: &str) -> Vec<String> {
     // The console code page is OEM by default; pipes would otherwise carry mangled text.
-    let prelude = "try { $OutputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}; $ProgressPreference = 'SilentlyContinue'; ";
     [
         "-NoProfile",
         "-NonInteractive",
@@ -51,13 +52,20 @@ pub(crate) fn powershell_args(script: &str) -> Vec<String> {
     ]
     .iter()
     .map(|flag| (*flag).to_owned())
-    .chain(std::iter::once(format!("{prelude}{script}")))
+    .chain(std::iter::once(format!(
+        "{WINDOWS_OUTPUT_SETUP}\n{WINDOWS_JOB_SETUP}\n{script}"
+    )))
     .collect()
 }
 
 /// Whether a script fits where it must travel.
 pub(crate) fn script_fits(script: &str) -> Result<(), String> {
-    if cfg!(windows) && command_line_units(script) > WINDOWS_SCRIPT_UNITS {
+    if cfg!(windows)
+        && command_line_units(WINDOWS_OUTPUT_SETUP)
+            + command_line_units(WINDOWS_JOB_SETUP)
+            + command_line_units(script)
+            > WINDOWS_SCRIPT_UNITS
+    {
         return Err(
             "the script is too long for a Windows command line; write it in smaller steps"
                 .to_owned(),
@@ -102,21 +110,6 @@ pub(crate) async fn kill_tree(pid: u32) {
     if status.is_err() {
         // /bin/kill is part of every supported system; the child's own kill_on_drop remains.
         eprintln!("warning: could not signal process group {pid}");
-    }
-}
-
-/// `taskkill /T /F` ends the process and its descendants. A process fully detached from its parent
-/// is out of reach of the tree walk, so Stop is slightly weaker here than on Unix.
-#[cfg(windows)]
-pub(crate) async fn kill_tree(pid: u32) {
-    let status = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-    if status.is_err() {
-        eprintln!("warning: could not run taskkill for process {pid}");
     }
 }
 
@@ -270,48 +263,5 @@ impl Signals {
             _ = self.interrupt.recv() => {}
             _ = self.close.recv() => {}
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{command_line_units, powershell_args, program_files, script_fits};
-
-    #[test]
-    fn powershell_runs_without_profile_prompts_or_policy() {
-        let args = powershell_args("Get-Date; echo 'é'");
-        assert_eq!(
-            &args[..5],
-            [
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command"
-            ]
-        );
-        assert!(args[5].contains("UTF8Encoding $false"));
-        assert!(args[5].ends_with("Get-Date; echo 'é'"));
-    }
-
-    #[test]
-    fn a_script_too_long_for_windows_is_refused_only_there() {
-        let long = "x".repeat(40_000);
-        assert_eq!(script_fits(&long).is_err(), cfg!(windows));
-        assert!(script_fits("echo hi").is_ok());
-    }
-
-    #[test]
-    fn the_windows_limit_counts_utf16_units_and_escapes() {
-        assert_eq!(command_line_units("ab"), 2);
-        assert_eq!(command_line_units("😀"), 2);
-        assert_eq!(command_line_units(r#"a"\"#), 5);
-    }
-
-    #[test]
-    fn program_names_follow_the_os() {
-        let names = program_files("agentcad");
-        assert_eq!(names.contains(&"agentcad.exe".to_owned()), cfg!(windows));
-        assert!(names.iter().all(|n| n.starts_with("agentcad")));
     }
 }

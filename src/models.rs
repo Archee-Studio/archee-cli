@@ -14,15 +14,16 @@ pub(crate) struct User {
 pub(crate) struct LoginStarted {
     pub(crate) device_code: String,
     pub(crate) user_code: String,
-    pub(crate) verification_url: String,
+    pub(crate) verification_uri_complete: String,
     pub(crate) expires_in: u64,
     pub(crate) interval: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct LoginPoll {
-    pub(crate) status: String,
-    pub(crate) token: Option<String>,
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct LoginTokens {
+    pub(crate) access_token: String,
+    pub(crate) refresh_token: String,
+    pub(crate) expires_in: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -130,6 +131,8 @@ struct RawPayload {
     script: Option<ScriptRequest>,
     #[serde(default)]
     file_operation: Option<FileOperationRequest>,
+    #[serde(default, rename = "project_id")]
+    _project_id: Option<String>,
 }
 
 impl TryFrom<RawPayload> for OperationPayload {
@@ -149,6 +152,8 @@ pub(crate) struct OperationEnvelope {
     pub(crate) operation_id: String,
     pub(crate) seq: i64,
     pub(crate) payload: OperationPayload,
+    #[serde(default)]
+    pub(crate) project_id: Option<String>,
 }
 
 /// What a receipt body may contain; `deny_unknown_fields` lets a stored one be revalidated.

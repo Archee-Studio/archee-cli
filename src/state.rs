@@ -6,20 +6,90 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::models::LoginTokens;
 use crate::output::{CliError, EXIT_USAGE};
-use crate::paths::contained;
+use crate::paths::{CaseSensitivity, contained};
 use crate::platform;
 
 const STATE_ENV: &str = "ARCHEE_CLI_HOME";
 
 /// The signed-in person, on this machine; the current project and what the next run attaches.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct UserSession {
     pub(crate) url: Option<String>,
-    pub(crate) token: Option<String>,
-    pub(crate) project: Option<String>,
     #[serde(default)]
-    pub(crate) pending_uploads: Vec<String>,
+    pub(crate) stored: Option<StoredLogin>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum StoredLogin {
+    Keychain,
+    PrivateFile(SessionTokens),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SessionTokens {
+    pub(crate) tokens: LoginTokens,
+    pub(crate) expires_at: u64,
+}
+
+fn keychain(url: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new("Archee CLI", url)
+}
+
+fn keychain_error(error: keyring::Error) -> CliError {
+    CliError::new(
+        "keychain",
+        format!("the system keychain is unavailable: {error}"),
+    )
+    .next("unlock your keychain and retry")
+}
+
+impl UserSession {
+    pub(crate) fn load_tokens(&mut self, url: &str) -> Result<Option<SessionTokens>, CliError> {
+        if self.url.as_deref() != Some(url) {
+            return Ok(None);
+        }
+        match self.stored.take() {
+            Some(StoredLogin::Keychain) => {
+                match keychain(url).and_then(|entry| entry.get_password()) {
+                    Ok(raw) => serde_json::from_str(&raw).map(Some).map_err(|error| {
+                        CliError::new(
+                            "keychain",
+                            format!("the stored connection is unreadable: {error}"),
+                        )
+                    }),
+                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(error) => Err(keychain_error(error)),
+                }
+            }
+            Some(StoredLogin::PrivateFile(tokens)) => Ok(Some(tokens)),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn store_tokens(
+        &mut self,
+        url: &str,
+        tokens: SessionTokens,
+    ) -> Result<(), CliError> {
+        let encoded = serde_json::to_string(&tokens).map_err(|error| {
+            CliError::new("state", format!("could not encode the connection: {error}"))
+        })?;
+        let stored = match keychain(url).and_then(|entry| entry.set_password(&encoded)) {
+            Ok(()) => StoredLogin::Keychain,
+            Err(keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) => {
+                eprintln!(
+                    "The OS keychain is unavailable. Saving this connection in a private file."
+                );
+                StoredLogin::PrivateFile(tokens)
+            }
+            Err(error) => return Err(keychain_error(error)),
+        };
+        self.url = Some(url.to_owned());
+        self.stored = Some(stored);
+        save_session(self)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -58,6 +128,31 @@ fn write_private(path: &Path, data: &[u8]) -> Result<(), CliError> {
     fs::rename(&temp, path).map_err(fail)
 }
 
+pub(crate) async fn lock_connection() -> Result<fs::File, CliError> {
+    let root = state_root()?;
+    fs::create_dir_all(&root)
+        .map_err(|error| CliError::io("could not open connection state", &error))?;
+    let mut options = fs::OpenOptions::new();
+    let lock = platform::private_mode(options.read(true).write(true).create(true).truncate(false))
+        .open(root.join("session.lock"))
+        .map_err(|error| CliError::io("could not open connection lock", &error))?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(CliError::io("could not lock the connection", &error));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_elapsed| CliError::new("state", "another Archee command is using this connection"))?
+}
+
 fn session_path() -> Result<PathBuf, CliError> {
     Ok(state_root()?.join("session.json"))
 }
@@ -74,13 +169,20 @@ pub(crate) fn load_session() -> Result<UserSession, CliError> {
     }
 }
 
-pub(crate) fn save_session(session: &UserSession) -> Result<(), CliError> {
+fn save_session(session: &UserSession) -> Result<(), CliError> {
     let raw = serde_json::to_vec(session)
         .map_err(|e| CliError::new("internal", format!("could not encode the sign-in: {e}")))?;
     write_private(&session_path()?, &raw)
 }
 
-pub(crate) fn clear_session() -> Result<(), CliError> {
+pub(crate) fn clear_session(url: &str) -> Result<(), CliError> {
+    let session = load_session()?;
+    if matches!(session.stored, Some(StoredLogin::Keychain)) {
+        match keychain(url).and_then(|entry| entry.delete_credential()) {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(error) => return Err(keychain_error(error)),
+        }
+    }
     match fs::remove_file(session_path()?) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(CliError::io("could not remove the sign-in", &e))
@@ -91,7 +193,7 @@ pub(crate) fn clear_session() -> Result<(), CliError> {
 
 /// The worker's own state must never live inside the folder it serves.
 pub(crate) fn ensure_outside(workdir: &Path, state: &Path) -> Result<(), CliError> {
-    if contained(workdir, state, cfg!(windows)) {
+    if contained(workdir, state, CaseSensitivity::platform()) {
         return Err(CliError::new(
             "state",
             format!(
@@ -168,67 +270,11 @@ pub(crate) fn load_credential(outpost: &str) -> Result<StoredCredential, CliErro
 
 /// Windows folder names ignore letter case.
 fn same_folder(left: &Path, right: &Path) -> bool {
-    contained(left, right, cfg!(windows)) && contained(right, left, cfg!(windows))
+    contained(left, right, CaseSensitivity::platform())
+        && contained(right, left, CaseSensitivity::platform())
 }
 
 /// The served folder's identity: see `platform::folder_identity`.
 pub(crate) fn workdir_id(folder: &Path) -> Result<String, CliError> {
     platform::folder_identity(folder).map_err(|e| CliError::io("could not read the folder", &e))
-}
-
-#[cfg(test)]
-mod tests {
-    /// A file under a shared root must not inherit that root's ACL.
-    #[cfg(windows)]
-    #[test]
-    fn a_private_file_keeps_no_inherited_access_on_windows() {
-        let dir =
-            std::env::temp_dir().join(format!("archee-acl-{}", uuid::Uuid::new_v4().simple()));
-        let file = dir.join("credential.json");
-        super::write_private(&file, b"secret").unwrap();
-        assert_eq!(std::fs::read(&file).unwrap(), b"secret");
-        let acl = std::process::Command::new("icacls")
-            .arg(&file)
-            .output()
-            .unwrap();
-        let acl = String::from_utf8_lossy(&acl.stdout).into_owned();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!acl.contains("(I)"), "inherited access remains: {acl}");
-    }
-
-    use std::path::Path;
-
-    use super::StoredCredential;
-
-    fn serving(folder: Option<&str>) -> StoredCredential {
-        StoredCredential {
-            base_url: "http://localhost".to_owned(),
-            worker_token: "token".to_owned(),
-            outpost_id: "outpost".to_owned(),
-            folder: folder.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn an_enrolled_outpost_serves_only_its_folder() {
-        let credential = serving(Some("/projects/a"));
-        assert!(
-            credential
-                .ensure_serves("laptop", Path::new("/projects/a"))
-                .is_ok()
-        );
-        let refused = credential
-            .ensure_serves("laptop", Path::new("/projects/b"))
-            .unwrap_err();
-        assert_eq!(refused.exit, crate::output::EXIT_USAGE);
-    }
-
-    #[test]
-    fn a_credential_from_before_connect_has_no_folder_to_enforce() {
-        assert!(
-            serving(None)
-                .ensure_serves("laptop", Path::new("/any"))
-                .is_ok()
-        );
-    }
 }

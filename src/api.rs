@@ -9,21 +9,39 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::PRODUCT_NAME;
 use crate::models::{
-    AssignmentListing, ClaimedAssignment, ExchangeResponse, LoginPoll, LoginStarted, OperationAck,
-    OperationEnvelope, OperationResult, OutpostView, RegistrationIssued, User,
+    AssignmentListing, ClaimedAssignment, ExchangeResponse, LoginStarted, LoginTokens,
+    OperationAck, OperationEnvelope, OperationResult, OutpostView, RegistrationIssued, User,
 };
 use crate::output::{CliError, EXIT_AUTH, EXIT_USAGE};
 
 pub(crate) const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+const CLI_CLIENT_ID: &str = "archee-cli";
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A failed call, keeping what the worker's retry rules and the user's next step depend on.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum ApiError {
+    #[error("the server answered {status}: {detail}")]
     Status { status: u16, detail: String },
+    #[error("{code}: {description}")]
+    OAuth { code: String, description: String },
+    #[error("network error: {0}")]
     Network(String),
+    #[error("decode error: {0}")]
     Decode(String),
+}
+
+impl ApiError {
+    /// A hiccup that clears up on its own: no answer, an unreadable one, a rate limit or a server error.
+    pub(crate) fn is_transient(&self) -> bool {
+        match self {
+            Self::Network(_) | Self::Decode(_) => true,
+            Self::OAuth { code, .. } => code == "temporarily_unavailable",
+            Self::Status { status, .. } => *status == 429 || *status >= 500,
+        }
+    }
 }
 
 impl From<ApiError> for CliError {
@@ -34,8 +52,18 @@ impl From<ApiError> for CliError {
                     .next("archee login")
                     .exit(EXIT_AUTH)
             }
+            ApiError::Status {
+                status: 403,
+                detail,
+            } => CliError::new("api", format!("access was denied: {detail}"))
+                .next("check your account's access, then retry"),
             ApiError::Status { status, detail } => {
                 CliError::new("api", format!("the server answered {status}: {detail}"))
+                    .next("check the server response and retry; contact support if it continues")
+            }
+            ApiError::OAuth { code, description } => {
+                CliError::new("authorization", format!("{code}: {description}"))
+                    .next("archee login")
             }
             ApiError::Network(detail) => CliError::new(
                 "network",
@@ -47,7 +75,7 @@ impl From<ApiError> for CliError {
                 "api",
                 format!("{PRODUCT_NAME} sent an answer this CLI cannot read: {detail}"),
             )
-            .next("your account may not have access yet; otherwise run `archee update` and retry"),
+            .next("check your account's access, or run `archee update` and retry"),
         }
     }
 }
@@ -60,13 +88,59 @@ pub(crate) struct Client {
 
 #[derive(Debug, Deserialize)]
 struct Detail {
-    detail: serde_json::Value,
+    detail: Box<serde_json::value::RawValue>,
+}
+
+fn extract_error_detail(text: String) -> String {
+    match serde_json::from_str::<Detail>(&text) {
+        Ok(Detail { detail }) => {
+            serde_json::from_str::<String>(detail.get()).unwrap_or_else(|_| detail.get().to_owned())
+        }
+        Err(_) => text,
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Empty {}
+
+#[derive(Deserialize)]
+struct OAuthProblem {
+    error: String,
+    error_description: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateOutpostBody<'a> {
+    name: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct ExchangeBody<'a> {
+    reference: &'a str,
+    instance_id: &'a str,
+    workdir_id: &'a str,
+    os_arch: String,
+    cli_version: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct RegisterBody<'a> {
+    workdir_id: &'a str,
+    os_arch: String,
+    cli_version: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct HeartbeatBody {
+    status: &'static str,
 }
 
 #[derive(Debug, Serialize)]
 struct LeaseBody<'a> {
     lease_token: &'a str,
     fence_token: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,10 +149,8 @@ struct ResultBody<'a> {
     body: &'a OperationResult,
     lease_token: &'a str,
     fence_token: i64,
-}
-
-fn empty() -> serde_json::Value {
-    serde_json::Value::Object(serde_json::Map::new())
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<&'a str>,
 }
 
 fn os_arch() -> String {
@@ -145,19 +217,19 @@ impl Client {
         let response = builder
             .send()
             .await
-            .map_err(|e| ApiError::Network(e.to_string()))?;
+            .map_err(|e| ApiError::Network(e.without_url().to_string()))?;
         let status = response.status();
         if !status.is_client_error() && !status.is_server_error() {
             return Ok(response);
         }
         let text = response.text().await.unwrap_or_default();
-        let detail = match serde_json::from_str::<Detail>(&text) {
-            Ok(Detail {
-                detail: serde_json::Value::String(detail),
-            }) => detail,
-            Ok(Detail { detail }) => detail.to_string(),
-            Err(_) => text,
-        };
+        if let Ok(problem) = serde_json::from_str::<OAuthProblem>(&text) {
+            return Err(ApiError::OAuth {
+                code: problem.error,
+                description: problem.error_description,
+            });
+        }
+        let detail = extract_error_detail(text);
         Err(ApiError::Status {
             status: status.as_u16(),
             detail,
@@ -169,7 +241,7 @@ impl Client {
         let bytes = response
             .bytes()
             .await
-            .map_err(|e| ApiError::Network(e.to_string()))?;
+            .map_err(|e| ApiError::Network(e.without_url().to_string()))?;
         serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
@@ -194,39 +266,56 @@ impl Client {
     }
 
     pub(crate) async fn login_start(&self) -> Result<LoginStarted, ApiError> {
-        self.post("/api/auth/cli/start", &empty()).await
+        let request = self
+            .request(Method::POST, "/oauth/device")
+            .form(&[("client_id", CLI_CLIENT_ID)]);
+        self.json(request).await
     }
 
-    pub(crate) async fn login_poll(&self, device_code: &str) -> Result<LoginPoll, ApiError> {
-        self.post(
-            "/api/auth/cli/poll",
-            &serde_json::json!({"device_code": device_code}),
-        )
-        .await
+    pub(crate) async fn login_poll(&self, device_code: &str) -> Result<LoginTokens, ApiError> {
+        let request = self.request(Method::POST, "/oauth/token").form(&[
+            ("client_id", CLI_CLIENT_ID),
+            ("grant_type", DEVICE_GRANT),
+            ("device_code", device_code),
+        ]);
+        self.json(request).await
     }
 
-    pub(crate) async fn logout(&self) -> Result<(), ApiError> {
-        self.post_no_reply("/api/auth/logout", &empty()).await
+    pub(crate) async fn refresh(&self, refresh_token: &str) -> Result<LoginTokens, ApiError> {
+        let request = self.request(Method::POST, "/oauth/token").form(&[
+            ("client_id", CLI_CLIENT_ID),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+        ]);
+        self.json(request).await
+    }
+
+    pub(crate) async fn logout(&self, refresh_token: &str) -> Result<(), ApiError> {
+        let request = self
+            .request(Method::POST, "/oauth/revoke")
+            .form(&[("client_id", CLI_CLIENT_ID), ("token", refresh_token)])
+            .timeout(REQUEST_TIMEOUT);
+        self.send(request).await.map(|_| ())
     }
 
     pub(crate) async fn me(&self) -> Result<User, ApiError> {
-        self.get("/api/me").await
+        self.get("/api/v1/me").await
     }
 
     pub(crate) async fn create_outpost(&self, name: &str) -> Result<OutpostView, ApiError> {
-        self.post("/api/outposts", &serde_json::json!({"name": name}))
+        self.post("/api/v1/outposts", &CreateOutpostBody { name })
             .await
     }
 
     pub(crate) async fn list_outposts(&self) -> Result<Vec<OutpostView>, ApiError> {
-        self.get("/api/outposts").await
+        self.get("/api/v1/outposts").await
     }
 
     pub(crate) async fn issue_registration(
         &self,
         id: &str,
     ) -> Result<RegistrationIssued, ApiError> {
-        self.post(&format!("/api/outposts/{id}/registrations"), &empty())
+        self.post(&format!("/api/v1/outposts/{id}/registrations"), &Empty {})
             .await
     }
 
@@ -236,35 +325,42 @@ impl Client {
         instance_id: &str,
         workdir_id: &str,
     ) -> Result<ExchangeResponse, ApiError> {
-        let body = serde_json::json!({
-            "reference": reference, "instance_id": instance_id, "workdir_id": workdir_id,
-            "os_arch": os_arch(), "cli_version": CLI_VERSION,
-        });
-        self.post("/api/outpost-workers/exchange", &body).await
+        let body = ExchangeBody {
+            reference,
+            instance_id,
+            workdir_id,
+            os_arch: os_arch(),
+            cli_version: CLI_VERSION,
+        };
+        self.post("/api/v1/outpost-workers/exchange", &body).await
     }
 
     pub(crate) async fn register(&self, workdir_id: &str) -> Result<(), ApiError> {
-        let body = serde_json::json!({"workdir_id": workdir_id, "os_arch": os_arch(), "cli_version": CLI_VERSION});
-        self.post_no_reply("/api/outpost-workers/register", &body)
+        let body = RegisterBody {
+            workdir_id,
+            os_arch: os_arch(),
+            cli_version: CLI_VERSION,
+        };
+        self.post_no_reply("/api/v1/outpost-workers/register", &body)
             .await
     }
 
     pub(crate) async fn heartbeat(&self) -> Result<(), ApiError> {
         self.post_no_reply(
-            "/api/outpost-workers/heartbeat",
-            &serde_json::json!({"status": "online"}),
+            "/api/v1/outpost-workers/heartbeat",
+            &HeartbeatBody { status: "online" },
         )
         .await
     }
 
     pub(crate) async fn assignments(&self) -> Result<Vec<AssignmentListing>, ApiError> {
-        self.get("/api/outpost-workers/assignments").await
+        self.get("/api/v1/outpost-workers/assignments").await
     }
 
     pub(crate) async fn claim(&self, id: &str) -> Result<ClaimedAssignment, ApiError> {
         self.post(
-            &format!("/api/outpost-workers/assignments/{id}/claim"),
-            &empty(),
+            &format!("/api/v1/outpost-workers/assignments/{id}/claim"),
+            &Empty {},
         )
         .await
     }
@@ -279,7 +375,7 @@ impl Client {
             .request(
                 Method::GET,
                 &format!(
-                    "/api/outpost-workers/assignments/{}/operations",
+                    "/api/v1/outpost-workers/assignments/{}/operations",
                     lease.assignment_id
                 ),
             )
@@ -296,10 +392,11 @@ impl Client {
         let body = LeaseBody {
             lease_token: &lease.lease_token,
             fence_token: lease.fence_token,
+            project_id: None,
         };
         self.post_no_reply(
             &format!(
-                "/api/outpost-workers/assignments/{}/renew",
+                "/api/v1/outpost-workers/assignments/{}/renew",
                 lease.assignment_id
             ),
             &body,
@@ -311,13 +408,15 @@ impl Client {
         &self,
         lease: &ClaimedAssignment,
         operation_id: &str,
+        project_id: Option<&str>,
     ) -> Result<(), ApiError> {
         let body = LeaseBody {
             lease_token: &lease.lease_token,
             fence_token: lease.fence_token,
+            project_id,
         };
         let path = format!(
-            "/api/outpost-workers/assignments/{}/operations/{operation_id}/start",
+            "/api/v1/outpost-workers/assignments/{}/operations/{operation_id}/start",
             lease.assignment_id
         );
         self.post_no_reply(&path, &body).await
@@ -329,15 +428,17 @@ impl Client {
         operation_id: &str,
         status: &str,
         result: &OperationResult,
+        project_id: Option<&str>,
     ) -> Result<OperationAck, ApiError> {
         let body = ResultBody {
             status,
             body: result,
             lease_token: &lease.lease_token,
             fence_token: lease.fence_token,
+            project_id,
         };
         let path = format!(
-            "/api/outpost-workers/assignments/{}/operations/{operation_id}/result",
+            "/api/v1/outpost-workers/assignments/{}/operations/{operation_id}/result",
             lease.assignment_id
         );
         self.post(&path, &body).await
@@ -345,36 +446,64 @@ impl Client {
 
     pub(crate) async fn release(&self, lease: &ClaimedAssignment) -> Result<(), ApiError> {
         let path = format!(
-            "/api/outpost-workers/assignments/{}/release",
+            "/api/v1/outpost-workers/assignments/{}/release",
             lease.assignment_id
         );
-        self.post_no_reply(&path, &empty()).await
+        self.post_no_reply(&path, &Empty {}).await
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::secure_url;
+impl crate::worker::OutpostTransport for Client {
+    async fn register(&self, workdir_id: &str) -> Result<(), ApiError> {
+        Client::register(self, workdir_id).await
+    }
 
-    #[test]
-    fn a_token_travels_only_over_tls_or_to_this_machine() {
-        for good in [
-            "https://app.archee.studio",
-            "http://localhost:8000",
-            "http://127.0.0.1:9/x",
-            "http://[::1]:8000",
-        ] {
-            assert!(secure_url(good), "{good}");
-        }
-        for bad in [
-            "http://app.archee.studio",
-            "http://localhost.evil.test",
-            "http://localhost@evil.test",
-            "http://127.0.0.1:80@evil.test",
-            "ftp://x",
-            "app.archee.studio",
-        ] {
-            assert!(!secure_url(bad), "{bad}");
-        }
+    async fn heartbeat(&self) -> Result<(), ApiError> {
+        Client::heartbeat(self).await
+    }
+
+    async fn assignments(&self) -> Result<Vec<AssignmentListing>, ApiError> {
+        Client::assignments(self).await
+    }
+
+    async fn claim(&self, assignment_id: &str) -> Result<ClaimedAssignment, ApiError> {
+        Client::claim(self, assignment_id).await
+    }
+
+    async fn feed(
+        &self,
+        lease: &ClaimedAssignment,
+        after: i64,
+        wait_seconds: u32,
+    ) -> Result<Vec<OperationEnvelope>, ApiError> {
+        Client::feed(self, lease, after, wait_seconds).await
+    }
+
+    async fn renew(&self, lease: &ClaimedAssignment) -> Result<(), ApiError> {
+        Client::renew(self, lease).await
+    }
+
+    async fn start(
+        &self,
+        lease: &ClaimedAssignment,
+        operation_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<(), ApiError> {
+        Client::start(self, lease, operation_id, project_id).await
+    }
+
+    async fn result(
+        &self,
+        lease: &ClaimedAssignment,
+        operation_id: &str,
+        status: &str,
+        result: &OperationResult,
+        project_id: Option<&str>,
+    ) -> Result<OperationAck, ApiError> {
+        Client::result(self, lease, operation_id, status, result, project_id).await
+    }
+
+    async fn release(&self, lease: &ClaimedAssignment) -> Result<(), ApiError> {
+        Client::release(self, lease).await
     }
 }

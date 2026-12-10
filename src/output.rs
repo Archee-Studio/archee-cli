@@ -15,6 +15,8 @@ pub(crate) struct CliError {
     pub(crate) next: Option<String>,
     #[serde(skip)]
     pub(crate) exit: u8,
+    #[serde(skip)]
+    pub(crate) silent: bool,
 }
 
 impl CliError {
@@ -24,6 +26,17 @@ impl CliError {
             message: message.into(),
             next: None,
             exit: EXIT_ERROR,
+            silent: false,
+        }
+    }
+
+    pub(crate) fn silent(code: u8) -> Self {
+        Self {
+            code: String::new(),
+            message: String::new(),
+            next: None,
+            exit: code,
+            silent: true,
         }
     }
 
@@ -62,10 +75,38 @@ struct Failure<'a> {
     error: &'a CliError,
 }
 
+/// The output shape selected by `--json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportStatus {
+    Ok,
+    Failed,
+}
+
 /// Print a result; a failure to serialize it is reported rather than lost.
-pub(crate) fn emit<T: Serialize>(as_json: bool, data: &T, text: &str) -> Result<(), CliError> {
-    if as_json {
-        let line = serde_json::to_string(&Success { ok: true, data })
+pub(crate) fn emit<T: Serialize>(
+    format: OutputFormat,
+    data: &T,
+    text: &str,
+) -> Result<(), CliError> {
+    emit_report(format, ReportStatus::Ok, data, text)
+}
+
+/// Print a structured report whose ok status may be false (e.g. `outpost doctor`).
+pub(crate) fn emit_report<T: Serialize>(
+    format: OutputFormat,
+    status: ReportStatus,
+    data: &T,
+    text: &str,
+) -> Result<(), CliError> {
+    if format == OutputFormat::Json {
+        let ok = status == ReportStatus::Ok;
+        let line = serde_json::to_string(&Success { ok, data })
             .map_err(|e| CliError::new("internal", format!("could not encode the result: {e}")))?;
         println!("{line}");
     } else {
@@ -75,8 +116,11 @@ pub(crate) fn emit<T: Serialize>(as_json: bool, data: &T, text: &str) -> Result<
 }
 
 /// Structured errors go to stdout with `--json`; plain ones to stderr.
-pub(crate) fn emit_error(as_json: bool, error: &CliError) {
-    if as_json {
+pub(crate) fn emit_error(format: OutputFormat, error: &CliError) {
+    if error.silent {
+        return;
+    }
+    if format == OutputFormat::Json {
         let failure = Failure { ok: false, error };
         match serde_json::to_string(&failure) {
             Ok(line) => println!("{line}"),

@@ -1,13 +1,9 @@
-//! The dial-out worker runtime: register, heartbeat, claim, feed, execute, post receipts.
-//!
-//! Outbound only: the worker polls the backend; the backend never connects in.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::api::{ApiError, Client};
 use crate::journal::{Journal, JournalReceipt};
@@ -28,6 +24,61 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 const IDLE_RELEASE: Duration = Duration::from_secs(30);
 const FEED_WAIT_SECONDS: u32 = 10;
 
+pub(crate) trait OutpostTransport: Send + Sync {
+    async fn register(&self, workdir_id: &str) -> Result<(), ApiError>;
+    fn heartbeat(&self) -> impl std::future::Future<Output = Result<(), ApiError>> + Send;
+    async fn assignments(&self) -> Result<Vec<crate::models::AssignmentListing>, ApiError>;
+    async fn claim(&self, assignment_id: &str) -> Result<ClaimedAssignment, ApiError>;
+    async fn feed(
+        &self,
+        lease: &ClaimedAssignment,
+        after: i64,
+        wait_seconds: u32,
+    ) -> Result<Vec<OperationEnvelope>, ApiError>;
+    fn renew(
+        &self,
+        lease: &ClaimedAssignment,
+    ) -> impl std::future::Future<Output = Result<(), ApiError>> + Send;
+    async fn start(
+        &self,
+        lease: &ClaimedAssignment,
+        operation_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<(), ApiError>;
+    async fn result(
+        &self,
+        lease: &ClaimedAssignment,
+        operation_id: &str,
+        status: &str,
+        result: &OperationResult,
+        project_id: Option<&str>,
+    ) -> Result<crate::models::OperationAck, ApiError>;
+    async fn release(&self, lease: &ClaimedAssignment) -> Result<(), ApiError>;
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WorkerTimings {
+    poll: Duration,
+    idle_poll: Duration,
+    backoff_ceiling: Duration,
+    heartbeat: Duration,
+    idle_release: Duration,
+    feed_wait_seconds: u32,
+}
+
+impl Default for WorkerTimings {
+    fn default() -> Self {
+        Self {
+            poll: POLL,
+            idle_poll: IDLE_POLL,
+            backoff_ceiling: BACKOFF_CEILING,
+            heartbeat: HEARTBEAT,
+            idle_release: IDLE_RELEASE,
+            feed_wait_seconds: FEED_WAIT_SECONDS,
+        }
+    }
+}
+
 fn expired(lease: &ClaimedAssignment) -> bool {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -36,17 +87,17 @@ fn expired(lease: &ClaimedAssignment) -> bool {
     epoch_seconds(&lease.expires_at).is_none_or(|at| at <= now)
 }
 
-/// What the heartbeat task and the serving loop share.
 #[derive(Debug)]
-struct Shared {
-    client: Client,
+struct Shared<T: OutpostTransport> {
+    transport: T,
+    timings: WorkerTimings,
     draining: watch::Sender<bool>,
     lease_lost: watch::Sender<bool>,
     lease: Mutex<Option<ClaimedAssignment>>,
     credential_lost: std::sync::atomic::AtomicBool,
 }
 
-impl Shared {
+impl<T: OutpostTransport> Shared<T> {
     fn set_lease(&self, lease: Option<ClaimedAssignment>) {
         *self.lease.lock().unwrap_or_else(PoisonError::into_inner) = lease;
     }
@@ -72,7 +123,7 @@ impl Shared {
             self.lose_lease("lease expired");
             return;
         }
-        match self.client.renew(&lease).await {
+        match self.transport.renew(&lease).await {
             Ok(()) => {}
             Err(ApiError::Status {
                 status: 401 | 403 | 404,
@@ -86,7 +137,7 @@ impl Shared {
     async fn heartbeat_loop(self: Arc<Self>) {
         let mut draining = self.draining.subscribe();
         loop {
-            match self.client.heartbeat().await {
+            match self.transport.heartbeat().await {
                 Ok(()) => {}
                 Err(ApiError::Status { status: 401, .. }) => {
                     eprintln!("worker credential rejected; shutting down");
@@ -99,7 +150,7 @@ impl Shared {
                 Err(error) => eprintln!("heartbeat failed, retrying: {}", CliError::from(error)),
             }
             self.renew().await;
-            if tokio::time::timeout(HEARTBEAT, draining.wait_for(|set| *set))
+            if tokio::time::timeout(self.timings.heartbeat, draining.wait_for(|set| *set))
                 .await
                 .is_ok()
             {
@@ -109,15 +160,22 @@ impl Shared {
     }
 }
 
-struct Runtime {
-    shared: Arc<Shared>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainOutcome {
+    Drained,
+    Forced,
+}
+
+struct Runtime<T: OutpostTransport> {
+    shared: Arc<Shared<T>>,
+    forced: Arc<Notify>,
     folder: PathBuf,
     journals: PathBuf,
     // A mutation whose start survived but whose result did not is never re-run.
     refused: HashSet<String>,
 }
 
-impl Runtime {
+impl<T: OutpostTransport + 'static> Runtime<T> {
     fn draining(&self) -> bool {
         *self.shared.draining.borrow()
     }
@@ -128,16 +186,20 @@ impl Runtime {
         let _waited = tokio::time::timeout(length, draining.wait_for(|set| *set)).await;
     }
 
-    async fn run(&mut self, workdir: &str) -> Result<(), CliError> {
-        self.shared.client.register(workdir).await?;
+    async fn run(&mut self, workdir: &str) -> Result<DrainOutcome, CliError> {
+        self.shared.transport.register(workdir).await?;
         let beat = tokio::spawn(Arc::clone(&self.shared).heartbeat_loop());
         eprintln!(
             "serving {} (outbound only; Ctrl-C drains)",
             self.folder.display()
         );
-        let outcome = self.serve_until_drained().await;
+        let forced = Arc::clone(&self.forced);
+        let outcome = tokio::select! {
+            outcome = self.serve_until_drained() => outcome.map(|()| DrainOutcome::Drained),
+            () = forced.notified() => Ok(DrainOutcome::Forced),
+        };
         beat.abort();
-        outcome?;
+        let outcome = outcome?;
         if self
             .shared
             .credential_lost
@@ -149,7 +211,7 @@ impl Runtime {
             )
             .exit(EXIT_AUTH));
         }
-        Ok(())
+        Ok(outcome)
     }
 
     async fn serve_until_drained(&mut self) -> Result<(), CliError> {
@@ -165,7 +227,7 @@ impl Runtime {
                 Err(Failure::Api(ApiError::Network(detail))) => {
                     eprintln!("connection lost ({detail}), retrying");
                     self.nap(backoff).await;
-                    backoff = (backoff * 2).min(BACKOFF_CEILING);
+                    backoff = (backoff * 2).min(self.shared.timings.backoff_ceiling);
                     true
                 }
                 Err(Failure::Api(ApiError::Status {
@@ -173,7 +235,7 @@ impl Runtime {
                     ..
                 })) => {
                     self.nap(backoff).await;
-                    backoff = (backoff * 2).min(BACKOFF_CEILING);
+                    backoff = (backoff * 2).min(self.shared.timings.backoff_ceiling);
                     true
                 }
                 Err(Failure::Api(ApiError::Status {
@@ -186,20 +248,20 @@ impl Runtime {
                 Err(Failure::Api(error)) => return Err(error.into()),
             };
             if !served {
-                self.nap(IDLE_POLL).await;
+                self.nap(self.shared.timings.idle_poll).await;
             }
         }
         Ok(())
     }
 
     async fn serve_available(&mut self) -> Result<bool, Failure> {
-        let pending = self.shared.client.assignments().await?;
+        let pending = self.shared.transport.assignments().await?;
         let mut served = false;
         for listing in pending {
             if self.draining() {
                 break;
             }
-            let lease = self.shared.client.claim(&listing.assignment_id).await?;
+            let lease = self.shared.transport.claim(&listing.assignment_id).await?;
             eprintln!(
                 "claimed assignment {} (fence {})",
                 lease.assignment_id, lease.fence_token
@@ -237,8 +299,8 @@ impl Runtime {
             }
             let batch = self
                 .shared
-                .client
-                .feed(lease, after, FEED_WAIT_SECONDS)
+                .transport
+                .feed(lease, after, self.shared.timings.feed_wait_seconds)
                 .await?;
             if let Some(last) = batch.last() {
                 idle = Duration::ZERO;
@@ -248,10 +310,12 @@ impl Runtime {
                 }
                 continue;
             }
-            self.nap(POLL.min(IDLE_RELEASE.saturating_sub(idle))).await;
-            idle += POLL;
-            if idle >= IDLE_RELEASE && !self.draining() {
-                self.shared.client.release(lease).await?;
+            let timings = self.shared.timings;
+            self.nap(timings.poll.min(timings.idle_release.saturating_sub(idle)))
+                .await;
+            idle += timings.poll;
+            if idle >= timings.idle_release && !self.draining() {
+                self.shared.transport.release(lease).await?;
                 eprintln!(
                     "released assignment {} after {} s idle",
                     lease.assignment_id,
@@ -260,7 +324,7 @@ impl Runtime {
                 return Ok(());
             }
         }
-        if let Err(error) = self.shared.client.release(lease).await {
+        if let Err(error) = self.shared.transport.release(lease).await {
             eprintln!(
                 "could not release the lease while draining: {}",
                 CliError::from(error)
@@ -280,13 +344,12 @@ impl Runtime {
             return Ok(());
         }
         journal.received(id, envelope.seq)?;
-        self.shared.client.start(lease, id).await?;
+        let project_id = envelope.project_id.as_deref();
+        self.shared.transport.start(lease, id, project_id).await?;
         journal.started(id)?;
         eprintln!("op {id} seq={}", envelope.seq);
         let cancel = self.shared.lease_lost.subscribe();
         let outcome = execute(&self.folder, &envelope.payload, cancel).await;
-        // While draining, a second Ctrl-C killed the command: report that, so the turn is not left
-        // waiting. If the lease really moved on, the server refuses this receipt.
         if *self.shared.lease_lost.borrow() && !self.draining() {
             // The lease moved on mid-run: the subprocess is dead and the receipt stays UNKNOWN.
             eprintln!("op {id} aborted: assignment lease lost");
@@ -301,14 +364,13 @@ impl Runtime {
         };
         journal.terminal(id, status, &result)?;
         self.shared
-            .client
-            .result(lease, id, status, &result)
+            .transport
+            .result(lease, id, status, &result, project_id)
             .await?;
         journal.acknowledged(id)?;
         Ok(())
     }
 
-    /// A stored result the server never confirmed is sent again, under the current fence.
     async fn repost(
         &mut self,
         journal: &Journal,
@@ -318,15 +380,18 @@ impl Runtime {
         let id = record.operation_id.as_str();
         match self
             .shared
-            .client
-            .result(lease, id, &record.receipt_status, &record.result)
+            .transport
+            .result(lease, id, &record.receipt_status, &record.result, None)
             .await
         {
             Ok(ack) => {
                 eprintln!("op {id} receipt {} acknowledged", ack.receipt_status);
                 journal.acknowledged(id)?;
             }
-            Err(ApiError::Status { detail, .. }) => {
+            Err(ApiError::Status {
+                status: 403 | 404 | 409,
+                detail,
+            }) => {
                 eprintln!("reposting {id} refused: {detail}");
                 journal.acknowledged(id)?; // the server moved on; never re-run
                 self.refused.insert(id.to_owned());
@@ -355,15 +420,16 @@ impl From<CliError> for Failure {
     }
 }
 
-/// SIGTERM or SIGINT (Windows: Ctrl-C or closing the console): finish the running operation, then drain. A second one kills it.
 fn drain_on_signals(
     draining: watch::Sender<bool>,
     lease_lost: watch::Sender<bool>,
+    forced: Arc<Notify>,
 ) -> Result<(), CliError> {
     let fail = |e: std::io::Error| CliError::io("could not watch for signals", &e);
     let mut signals = Signals::new().map_err(fail)?;
     tokio::spawn(async move {
-        for presses in 0.. {
+        let mut presses = 0;
+        loop {
             signals.recv().await;
             if presses == 0 {
                 eprintln!("disconnecting after the running command; press Ctrl-C again to stop it");
@@ -371,14 +437,14 @@ fn drain_on_signals(
             } else if presses == 1 {
                 lease_lost.send_replace(true);
             } else {
-                std::process::exit(130);
+                forced.notify_one();
             }
+            presses += 1;
         }
     });
     Ok(())
 }
 
-/// The folder to serve, checked: it exists and the worker's own state is not inside it.
 pub(crate) fn served_folder(workdir: &str) -> Result<PathBuf, CliError> {
     let folder = dunce::canonicalize(workdir)
         .ok()
@@ -390,7 +456,6 @@ pub(crate) fn served_folder(workdir: &str) -> Result<PathBuf, CliError> {
     Ok(folder)
 }
 
-/// Trade a one-use reference for the worker credential and keep it outside the folder.
 pub(crate) async fn enroll(
     url: &str,
     outpost: &str,
@@ -411,6 +476,9 @@ pub(crate) async fn enroll(
     Ok(credential)
 }
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) async fn start(outpost: &str, workdir: &str) -> Result<(), CliError> {
     let folder = served_folder(workdir)?;
     let state = state_root()?;
@@ -420,9 +488,11 @@ pub(crate) async fn start(outpost: &str, workdir: &str) -> Result<(), CliError> 
     let client = Client::new(&stored.base_url, Some(&stored.worker_token))?;
     let (draining, _) = watch::channel(false);
     let (lease_lost, _) = watch::channel(false);
-    drain_on_signals(draining.clone(), lease_lost.clone())?;
+    let forced = Arc::new(Notify::new());
+    drain_on_signals(draining.clone(), lease_lost.clone(), Arc::clone(&forced))?;
     let shared = Arc::new(Shared {
-        client,
+        transport: client,
+        timings: WorkerTimings::default(),
         draining,
         lease_lost,
         lease: Mutex::new(None),
@@ -430,9 +500,19 @@ pub(crate) async fn start(outpost: &str, workdir: &str) -> Result<(), CliError> 
     });
     let mut runtime = Runtime {
         shared,
+        forced,
         folder,
         journals: state.join("journal"),
         refused: HashSet::new(),
     };
-    runtime.run(&identity).await
+    let outcome = runtime.run(&identity).await?;
+    finish(outcome)
+}
+
+/// A forced stop (a third signal) ends the process like an interrupted command, quietly.
+fn finish(outcome: DrainOutcome) -> Result<(), CliError> {
+    match outcome {
+        DrainOutcome::Forced => Err(CliError::silent(130)),
+        DrainOutcome::Drained => Ok(()),
+    }
 }

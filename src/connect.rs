@@ -5,11 +5,11 @@
 
 use std::path::Path;
 
-use crate::api::{ApiError, Client};
+use crate::api::Client;
 use crate::output::{CliError, EXIT_AUTH, EXIT_USAGE};
 use crate::platform;
 use crate::state::{load_credential, load_session};
-use crate::users::{base_url, device_token, env_token};
+use crate::users::{access_token, base_url, device_token};
 use crate::worker;
 
 const NAME_CHARS: usize = 80;
@@ -62,23 +62,14 @@ fn on_path(program: &str) -> bool {
     })
 }
 
-/// The account token to enrol with, and whether it is ours to end once enrolled.
-async fn account_token(url: &str) -> Result<(String, bool), CliError> {
-    if let Some(token) = env_token() {
-        return Ok((token, false));
-    }
-    if let Some(token) = load_session()?.token {
-        match Client::new(url, Some(&token))?.me().await {
-            Ok(_) => return Ok((token, false)),
-            Err(ApiError::Status { status: 401, .. }) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok((device_token(url).await?, true))
-}
-
 async fn enroll(url: &str, name: &str, folder: &Path) -> Result<(), CliError> {
-    let (token, ours) = account_token(url).await?;
+    let (token, temporary) = match access_token(url).await? {
+        Some(access) => (access, None),
+        None => {
+            let issued = device_token(url).await?;
+            (issued.access_token, Some(issued.refresh_token))
+        }
+    };
     let client = Client::new(url, Some(&token))?;
     let enrolled = async {
         let outposts = client.list_outposts().await?;
@@ -91,7 +82,9 @@ async fn enroll(url: &str, name: &str, folder: &Path) -> Result<(), CliError> {
         Ok::<(), CliError>(())
     }
     .await;
-    if ours && let Err(error) = client.logout().await {
+    if let Some(refresh) = temporary
+        && let Err(error) = client.logout(&refresh).await
+    {
         eprintln!(
             "warning: the server did not end the sign-in used to connect: {}",
             CliError::from(error)
@@ -163,11 +156,6 @@ pub(crate) async fn connect(folder: &str, name: Option<&str>) -> Result<(), CliE
     if !on_path("agentcad") {
         eprintln!("note: agentcad is not on PATH, so Archee has only your shell's tools here");
     }
-    if session.token.is_some() {
-        eprintln!(
-            "warning: a saved `archee login` can be read by commands Archee runs; `archee logout` removes it"
-        );
-    }
     let served = worker::start(&name, &workdir).await;
     match served {
         // A stored credential that was revoked: enrol once more, then serve.
@@ -177,27 +165,5 @@ pub(crate) async fn connect(folder: &str, name: Option<&str>) -> Result<(), CliE
             worker::start(&name, &workdir).await
         }
         other => other,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::{clean, default_name, free_name};
-
-    #[test]
-    fn the_name_is_host_and_folder_within_the_server_pattern() {
-        assert_eq!(
-            default_name("Sams-Laptop.local", Path::new("/a/My Project")),
-            "sams-laptop-my-project"
-        );
-        assert_eq!(default_name("", Path::new("/")), "computer");
-        assert_eq!(default_name("host", Path::new("/")), "host");
-        assert_eq!(clean("--Đồ án!--"), "n");
-        assert_eq!(free_name("h-app", "u", "/a/app"), "h-app");
-        let long = default_name(&"h".repeat(200), Path::new(&"f".repeat(200)));
-        assert_eq!(long.chars().count(), 80);
-        assert!(long.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     }
 }

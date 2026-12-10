@@ -1,4 +1,8 @@
 # cargo package drops workspace profiles, and cargo-dist builds with this one.
 [profile.dist]
 inherits = "release"
-lto = "thin"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

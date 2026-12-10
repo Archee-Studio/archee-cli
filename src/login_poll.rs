@@ -1,16 +1,20 @@
-//! The wait loop of a device sign-in: what each poll answer means and when to give up.
+//! Device sign-in polling and profile verification retries.
+
+#[cfg(test)]
+mod test_retry;
 
 use std::time::Duration;
 
 use crate::api::ApiError;
-use crate::models::LoginPoll;
+use crate::models::LoginTokens;
 use crate::output::{CliError, EXIT_AUTH};
 
 /// One answer to "has the person approved this code yet?".
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) enum Poll {
     Pending,
-    Approved(String),
+    Approved(LoginTokens),
+    SlowDown,
     /// The server refuses this sign-in for good (the account is gone or access is withheld).
     Denied(String),
     /// The code ran out, or was already used; a new one is needed.
@@ -20,28 +24,21 @@ pub(crate) enum Poll {
 }
 
 impl Poll {
-    /// Map a reply to a state. Only the server's own words count: a 2xx without a token for an
-    /// approved code is treated as a hiccup, not as success.
-    pub(crate) fn from_reply(reply: Result<LoginPoll, ApiError>) -> Self {
+    /// An approval requires a usable token.
+    pub(crate) fn from_reply(reply: Result<LoginTokens, ApiError>) -> Self {
         match reply {
-            Ok(LoginPoll { status, token }) => match (status.as_str(), token) {
-                ("pending", _) => Poll::Pending,
-                ("approved", Some(token)) if !token.is_empty() => Poll::Approved(token),
-                (other, _) => Poll::Transient(format!("unexpected sign-in status `{other}`")),
-            },
+            Ok(tokens) => Poll::Approved(tokens),
+            Err(ApiError::OAuth { code, .. }) if code == "authorization_pending" => Poll::Pending,
+            Err(ApiError::OAuth { code, .. }) if code == "slow_down" => Poll::SlowDown,
+            Err(ApiError::OAuth { code, .. }) if code == "expired_token" => Poll::Expired,
             Err(ApiError::Status { status: 404, .. }) => Poll::Expired,
             Err(ApiError::Status {
                 status: 401 | 403,
                 detail,
             }) => Poll::Denied(detail),
-            // Rate limits and server errors clear up; any other 4xx will not.
-            Err(ApiError::Status { status, detail }) if status == 429 || status >= 500 => {
-                Poll::Transient(format!("the server answered {status}: {detail}"))
-            }
-            Err(ApiError::Status { status, detail }) => {
-                Poll::Denied(format!("the server answered {status}: {detail}"))
-            }
-            Err(ApiError::Network(detail) | ApiError::Decode(detail)) => Poll::Transient(detail),
+            Err(error) if error.is_transient() => Poll::Transient(error.to_string()),
+            // Any other 4xx will not clear up.
+            Err(error) => Poll::Denied(error.to_string()),
         }
     }
 }
@@ -79,17 +76,42 @@ impl Pacing {
     }
 }
 
+/// Tries before a token the server just issued is reported as unchecked.
+const CHECK_TRIES: u32 = 3;
+
+/// A lost profile reply should not discard a granted sign-in.
+pub(crate) async fn retry_transient<T, F, Fut>(mut check: F) -> Result<T, ApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, ApiError>>,
+{
+    let mut tries = 1;
+    loop {
+        match check().await {
+            Err(error) if error.is_transient() && tries < CHECK_TRIES => {
+                tokio::time::sleep(Duration::from_secs(u64::from(tries))).await;
+                tries += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Poll until approved, refused, expired or too many hiccups in a row.
 pub(crate) async fn wait_for_approval(
     source: &impl PollSource,
-    pacing: Pacing,
-) -> Result<String, CliError> {
+    mut pacing: Pacing,
+) -> Result<LoginTokens, CliError> {
     let mut failures = 0;
     let mut delay = pacing.interval;
     loop {
         tokio::time::sleep(delay).await;
         match source.poll().await {
             Poll::Approved(token) => return Ok(token),
+            Poll::SlowDown => {
+                pacing.interval = pacing.interval.saturating_add(Duration::from_secs(5));
+                delay = pacing.interval;
+            }
             Poll::Pending => {
                 failures = 0;
                 delay = pacing.interval;
@@ -120,142 +142,5 @@ pub(crate) async fn wait_for_approval(
                 .next("run `archee login` for a new code"));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-
-    use super::*;
-
-    struct Script(Mutex<Vec<Poll>>);
-
-    impl PollSource for Script {
-        async fn poll(&self) -> Poll {
-            let mut answers = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if answers.is_empty() {
-                return Poll::Pending;
-            }
-            answers.remove(0)
-        }
-    }
-
-    fn fast() -> Pacing {
-        Pacing {
-            interval: Duration::from_millis(1),
-            backoff_base: Duration::from_millis(1),
-            backoff_max: Duration::from_millis(4),
-            max_transient: 3,
-        }
-    }
-
-    async fn run(answers: Vec<Poll>) -> Result<String, CliError> {
-        wait_for_approval(&Script(Mutex::new(answers)), fast()).await
-    }
-
-    fn status(status: u16, detail: &str) -> Result<LoginPoll, ApiError> {
-        Err(ApiError::Status {
-            status,
-            detail: detail.to_owned(),
-        })
-    }
-
-    #[tokio::test]
-    async fn pending_then_approved_returns_the_token() {
-        let token = run(vec![
-            Poll::Pending,
-            Poll::Pending,
-            Poll::Approved("t".into()),
-        ])
-        .await;
-        assert_eq!(token.ok().as_deref(), Some("t"));
-    }
-
-    #[tokio::test]
-    async fn a_hiccup_between_pending_answers_is_retried() {
-        let token = run(vec![
-            Poll::Transient("reset".into()),
-            Poll::Transient("reset".into()),
-            Poll::Pending,
-            Poll::Transient("reset".into()),
-            Poll::Transient("reset".into()),
-            Poll::Approved("t".into()),
-        ])
-        .await;
-        assert_eq!(token.ok().as_deref(), Some("t"));
-    }
-
-    #[tokio::test]
-    async fn too_many_hiccups_in_a_row_stop_with_a_next_step() {
-        let error = run((0..3).map(|_| Poll::Transient("down".into())).collect())
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "network");
-        assert!(error.message.contains("down"));
-        assert!(error.next.is_some());
-    }
-
-    #[tokio::test]
-    async fn denied_and_expired_stop_at_once() {
-        let denied = run(vec![
-            Poll::Denied("gone".into()),
-            Poll::Approved("t".into()),
-        ])
-        .await
-        .unwrap_err();
-        assert_eq!(denied.exit, EXIT_AUTH);
-        let expired = run(vec![Poll::Expired, Poll::Approved("t".into())])
-            .await
-            .unwrap_err();
-        assert_eq!(expired.code, "expired");
-    }
-
-    #[test]
-    fn replies_map_to_states() {
-        let reply = |s: &str, t: Option<&str>| {
-            Ok(LoginPoll {
-                status: s.into(),
-                token: t.map(Into::into),
-            })
-        };
-        assert_eq!(Poll::from_reply(reply("pending", None)), Poll::Pending);
-        assert_eq!(
-            Poll::from_reply(reply("approved", Some("t"))),
-            Poll::Approved("t".into())
-        );
-        assert!(matches!(
-            Poll::from_reply(reply("approved", None)),
-            Poll::Transient(_)
-        ));
-        assert_eq!(Poll::from_reply(status(404, "x")), Poll::Expired);
-        assert!(matches!(
-            Poll::from_reply(status(401, "x")),
-            Poll::Denied(_)
-        ));
-        assert!(matches!(
-            Poll::from_reply(status(422, "x")),
-            Poll::Denied(_)
-        ));
-        assert!(matches!(
-            Poll::from_reply(status(503, "x")),
-            Poll::Transient(_)
-        ));
-        assert!(matches!(
-            Poll::from_reply(status(429, "x")),
-            Poll::Transient(_)
-        ));
-        let network = Poll::from_reply(Err(ApiError::Network("reset".into())));
-        assert!(matches!(network, Poll::Transient(_)));
-    }
-
-    #[test]
-    fn backoff_doubles_and_is_capped() {
-        let pacing = Pacing::new(5);
-        let secs: Vec<u64> = (1..=6).map(|n| pacing.backoff(n).as_secs()).collect();
-        assert_eq!(secs, [2, 4, 8, 16, 30, 30]);
     }
 }

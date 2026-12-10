@@ -16,7 +16,7 @@ use crate::models::{
     FileAction, FileOperationRequest, GrepMatch, ListEntry, OperationPayload, OperationResult,
     ScriptRequest,
 };
-use crate::paths::{contained, windows_violation};
+use crate::paths::{CaseSensitivity, contained, windows_violation};
 use crate::platform;
 
 /// Set for scripts the agent runs here, so `archee` refuses account commands.
@@ -94,7 +94,7 @@ pub(crate) fn resolve(workdir: &Path, relative: &str) -> Result<PathBuf, Operati
             Err(error) => return Err(error.into()),
         }
     };
-    if !contained(&root, &resolved, cfg!(windows)) {
+    if !contained(&root, &resolved, CaseSensitivity::platform()) {
         return fail(format!("path escapes the served folder: {relative}"));
     }
     Ok(resolved)
@@ -158,6 +158,7 @@ async fn run_script(
     }
     command.env(ON_COMPUTER_ENV, "1");
     let mut child = command.spawn()?;
+    #[cfg(unix)]
     let pid = child.id();
     let stdout = child
         .stdout
@@ -182,8 +183,15 @@ async fn run_script(
     let status = match status {
         Some(status) => Some(status),
         None => {
+            #[cfg(unix)]
             if let Some(pid) = pid {
                 platform::kill_tree(pid).await;
+            }
+            #[cfg(windows)]
+            if let Err(error) = child.start_kill()
+                && child.try_wait()?.is_none()
+            {
+                return Err(error.into());
             }
             tokio::time::timeout(DRAIN, child.wait())
                 .await
@@ -233,59 +241,79 @@ fn ensure_parent(path: &Path) -> Result<(), OperationFailure> {
     Ok(())
 }
 
-/// `*`, `?` and `[...]`, as Python's `fnmatch` on POSIX names.
-pub(crate) fn fnmatch(pattern: &str, name: &str) -> bool {
+fn fnmatch_chars(pattern: &[char], name: &str) -> bool {
     fn set_match(set: &[char], c: char) -> bool {
         let (negated, set) = match set.split_first() {
             Some(('!', rest)) => (true, rest),
             _ => (false, set),
         };
         let mut found = false;
-        let mut items = set.iter().peekable();
-        while let Some(&low) = items.next() {
-            let mut lookahead = items.clone();
-            if lookahead.next() == Some(&'-')
-                && let Some(&&high) = lookahead.peek()
-            {
-                found |= (low..=high).contains(&c);
-                items = lookahead;
-                items.next();
+        let mut rest = set;
+        while let Some((&low, tail)) = rest.split_first() {
+            if let ['-', high, next @ ..] = tail {
+                found |= (low..=*high).contains(&c);
+                rest = next;
             } else {
                 found |= low == c;
+                rest = tail;
             }
         }
         found != negated
     }
-    fn go(pattern: &[char], name: &[char]) -> bool {
-        match pattern.split_first() {
-            None => name.is_empty(),
-            Some(('*', rest)) => {
-                (0..=name.len()).any(|skip| name.get(skip..).is_some_and(|n| go(rest, n)))
+
+    let name: Vec<char> = name.chars().collect();
+    let mut pi = 0_usize;
+    let mut ni = 0_usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ni = 0_usize;
+
+    while ni < name.len() {
+        if pattern.get(pi) == Some(&'*') {
+            while pattern.get(pi) == Some(&'*') {
+                pi += 1;
             }
-            Some((first, rest)) => {
-                let Some((c, tail)) = name.split_first() else {
-                    return false;
-                };
-                if *first == '?' {
-                    return go(rest, tail);
-                }
-                if *first == '['
-                    && let Some(end) = rest.iter().skip(1).position(|p| *p == ']').map(|at| at + 1)
-                    && let (Some(set), Some(after)) = (rest.get(..end), rest.get(end + 1..))
+            star_pi = Some(pi);
+            star_ni = ni;
+            continue;
+        }
+        let Some(&c) = name.get(ni) else {
+            break;
+        };
+        let matched_step = match pattern.get(pi) {
+            Some(&'?') => Some(1),
+            Some(&'[') => {
+                let rest = pattern.get(pi + 1..).unwrap_or(&[]);
+                if let Some(end) = rest.iter().skip(1).position(|p| *p == ']').map(|at| at + 1)
+                    && let Some(set) = rest.get(..end)
                 {
-                    return set_match(set, *c) && go(after, tail);
+                    set_match(set, c).then_some(end + 2)
+                } else {
+                    (c == '[').then_some(1)
                 }
-                first == c && go(rest, tail)
             }
+            Some(&pc) => (pc == c).then_some(1),
+            None => None,
+        };
+        if let Some(step) = matched_step {
+            pi += step;
+            ni += 1;
+        } else if let Some(sp) = star_pi {
+            star_ni += 1;
+            ni = star_ni;
+            pi = sp;
+        } else {
+            return false;
         }
     }
-    let pattern: Vec<char> = pattern.chars().collect();
-    let name: Vec<char> = name.chars().collect();
-    go(&pattern, &name)
+    while pattern.get(pi) == Some(&'*') {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
 /// Regular files only: a symlink (or Windows junction) inside the folder may point outside it.
 fn bounded_files(workdir: &Path, pattern: Option<&str>) -> Result<Vec<PathBuf>, OperationFailure> {
+    let pattern_chars: Option<Vec<char>> = pattern.map(|p| p.chars().collect());
     let mut files = Vec::new();
     let mut seen = 0_usize;
     let mut stack = vec![workdir.to_path_buf()];
@@ -299,7 +327,10 @@ fn bounded_files(workdir: &Path, pattern: Option<&str>) -> Result<Vec<PathBuf>, 
                 stack.push(entry.path());
                 continue;
             }
-            if pattern.is_some_and(|p| !fnmatch(p, &entry.file_name().to_string_lossy())) {
+            if pattern_chars
+                .as_deref()
+                .is_some_and(|p| !fnmatch_chars(p, &entry.file_name().to_string_lossy()))
+            {
                 continue;
             }
             seen += 1;
@@ -350,10 +381,16 @@ fn read_file(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    Truncate,
+    Append,
+}
+
 fn write_file(
     workdir: &Path,
     request: &FileOperationRequest,
-    append: bool,
+    mode: WriteMode,
 ) -> Result<OperationResult, OperationFailure> {
     let Some(content) = &request.content else {
         return fail("write needs string content");
@@ -363,12 +400,17 @@ fn write_file(
     }
     let target = resolve(workdir, &request.path)?;
     ensure_parent(&target)?;
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(append)
-        .write(true)
-        .truncate(!append)
-        .open(&target)?;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true);
+    match mode {
+        WriteMode::Truncate => {
+            options.truncate(true);
+        }
+        WriteMode::Append => {
+            options.append(true);
+        }
+    }
+    let mut file = options.open(&target)?;
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
     Ok(OperationResult::Write {
@@ -417,8 +459,8 @@ fn run_file_operation(
 ) -> Result<OperationResult, OperationFailure> {
     match request.action {
         FileAction::Read => read_file(workdir, request),
-        FileAction::Write => write_file(workdir, request, false),
-        FileAction::Append => write_file(workdir, request, true),
+        FileAction::Write => write_file(workdir, request, WriteMode::Truncate),
+        FileAction::Append => write_file(workdir, request, WriteMode::Append),
         FileAction::Delete => {
             let target = resolve(workdir, &request.path)?;
             regular_file(&target)?;

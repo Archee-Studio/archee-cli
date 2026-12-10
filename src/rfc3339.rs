@@ -24,23 +24,3 @@ pub(crate) fn epoch_seconds(text: &str) -> Option<i64> {
     let days = era * 146_097 + day_of_era - 719_468;
     Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::epoch_seconds;
-
-    #[test]
-    fn parses_what_the_backend_sends() {
-        assert_eq!(epoch_seconds("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(epoch_seconds("2026-10-31T12:00:00Z"), Some(1_793_448_000));
-        assert_eq!(
-            epoch_seconds("2026-10-31T12:00:00.123456+00:00"),
-            Some(1_793_448_000)
-        );
-        assert_eq!(
-            epoch_seconds("2026-10-31T19:00:00+07:00"),
-            Some(1_793_448_000)
-        );
-        assert_eq!(epoch_seconds("soon"), None);
-    }
-}

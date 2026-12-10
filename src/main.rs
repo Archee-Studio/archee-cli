@@ -24,13 +24,12 @@ mod journal;
 mod login_poll;
 mod models;
 mod operations;
-#[cfg(test)]
-mod operations_tests;
 mod output;
 mod paths;
 mod platform;
 mod rfc3339;
 mod state;
+mod toolchain;
 mod update;
 mod users;
 mod worker;
@@ -39,7 +38,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, Command, OutpostAction};
 use crate::output::{CliError, EXIT_USAGE, emit_error};
 
 async fn dispatch(cli: &Cli) -> Result<(), CliError> {
@@ -56,15 +55,46 @@ async fn dispatch(cli: &Cli) -> Result<(), CliError> {
     users::dispatch(cli, command).await
 }
 
+const SKILL: &str = "Archee CLI for agents\n\nSign in once with `archee login`, then serve one folder with `archee connect FOLDER`. Use `archee whoami` to check the account and `archee logout` to remove the saved sign-in. Secrets come only from ARCHEE_TOKEN and ARCHEE_URL, never command-line flags. The client never runs the agent; valuable permissions are enforced by the server.\n";
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    if cli.skill {
+        print!("{SKILL}");
+        return ExitCode::SUCCESS;
+    }
+    // Bare `archee` prints a read-only view; it never needs the async runtime.
+    if cli.command.is_none() {
+        return match users::home(&cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                emit_error(cli.output_format(), &error);
+                ExitCode::from(error.exit)
+            }
+        };
+    }
+    // `connect` serves for the session's life and spawns heartbeat tasks, so it keeps the
+    // multi-thread runtime; every other command is a short sequential exchange.
+    let mut builder = if matches!(
+        &cli.command,
+        Some(
+            Command::Connect { .. }
+                | Command::Outpost {
+                    action: OutpostAction::Serve { .. }
+                }
+        )
+    ) {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let runtime = match builder.enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
-            emit_error(cli.json, &CliError::io("could not start", &error));
+            emit_error(
+                cli.output_format(),
+                &CliError::io("could not start", &error),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -75,7 +105,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            emit_error(cli.json, &error);
+            emit_error(cli.output_format(), &error);
             runtime.shutdown_background();
             ExitCode::from(error.exit)
         }

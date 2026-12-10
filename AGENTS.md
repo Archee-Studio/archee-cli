@@ -2,15 +2,13 @@
 
 `archee` connects a folder on the user's computer to Archee Studio. It is a thin client: limits, permissions and decisions live on the server.
 
-## Commands
+## Verify
 
 ```sh
-cargo build --release          # target/release/archee
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test && cargo clippy --all-targets -- -D warnings
 ```
 
-Every command takes `--json`. Exit codes: 0 ok, 1 error, 2 usage, 3 sign-in needed. Environment: `ARCHEE_URL` (default `https://app.archee.studio`; plain `http` only for localhost), `ARCHEE_TOKEN` (instead of the stored sign-in).
+Exit codes: 0 ok, 1 error, 2 usage, 3 sign-in needed. `ARCHEE_URL` allows plain `http` only for localhost.
 
 ## How `connect` behaves
 

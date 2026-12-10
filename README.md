@@ -11,7 +11,7 @@ archee login
 archee connect ./my-gearbox                  # Ctrl-C to stop
 ```
 
-`archee whoami`, `archee logout` and `archee update` do what they say; every command takes `--json`. Windows is in beta.
+`archee whoami`, `archee logout` and `archee update` do what they say; every command takes `--json` for results and errors. `connect` also prints status as text. Remove `ARCHEE_TOKEN` from your environment to stop using an environment token after logout.
 
 `connect` is not a sandbox: commands Archee runs there act as you. Read [SECURITY.md](https://github.com/Archee-Studio/archee-cli/blob/main/SECURITY.md) before connecting a folder.
 
